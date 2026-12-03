@@ -54,6 +54,19 @@ export function isValidHwidHash(hash) {
   return typeof hash === 'string' && VALID_HASH_RE.test(hash.trim());
 }
 
+function hasUnsafeKey(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) return node.some(hasUnsafeKey);
+  if (
+    Object.prototype.hasOwnProperty.call(node, '__proto__') ||
+    Object.prototype.hasOwnProperty.call(node, 'constructor') ||
+    Object.prototype.hasOwnProperty.call(node, 'prototype')
+  ) {
+    return true;
+  }
+  return Object.values(node).some(hasUnsafeKey);
+}
+
 /**
  * Valida um objeto de arquivo .txt importado antes de aplicar no jogo.
  * Rejeita protótipos poluídos e campos inválidos.
@@ -74,8 +87,7 @@ export function parseSafeTxtPayload(rawText) {
     throw new Error('Estrutura JSON inválida no arquivo .txt.');
   }
 
-  if (Object.prototype.hasOwnProperty.call(parsed, '__proto__') ||
-      Object.prototype.hasOwnProperty.call(parsed, 'constructor')) {
+  if (hasUnsafeKey(parsed)) {
     throw new Error('Conteúdo bloqueado por segurança.');
   }
 

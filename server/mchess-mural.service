@@ -5,12 +5,21 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=www-data
+Group=www-data
 WorkingDirectory=/opt/mchess-mural
+Environment=HOST=127.0.0.1
 Environment=PORT=8098
 Environment=MURAL_FILE=/var/lib/mchess-mural/mural-global.txt
+Environment=HONEYPOT_LOG_FILE=/var/log/mchess-mural/honeypot.jsonl
 ExecStart=/usr/bin/python3 /opt/mchess-mural/mural_server.py
 Restart=always
 RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mchess-mural /var/log/mchess-mural
 
 [Install]
 WantedBy=multi-user.target

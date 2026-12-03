@@ -28,6 +28,7 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    sourcemap: false,
     assetsInlineLimit: 4096,
     rollupOptions: {
       input: {

@@ -1,27 +1,45 @@
 #!/usr/bin/env python3
 """
 MChess 3D - Servidor Universal do Mural (Node 07 VPS).
-Zero dependencias externas (apenas biblioteca padrao Python 3).
-Armazena o ranking global em texto puro (.txt) e expoe API REST com CORS.
+Zero dependências externas (apenas biblioteca padrão Python 3).
+Armazena o ranking global em texto puro (.txt), expõe API REST com CORS e rotas-isca honeypot.
 """
 
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import sys
 import threading
+import time
+import urllib.request
 
+HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8098"))
 MURAL_FILE = os.environ.get("MURAL_FILE", "/var/lib/mchess-mural/mural-global.txt")
+HONEYPOT_LOG_FILE = os.environ.get("HONEYPOT_LOG_FILE", "/var/log/mchess-mural/honeypot.jsonl")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS",
     "https://magnocat.github.io,http://localhost:5173,http://127.0.0.1:5173",
 ).split(",")
 MAX_BODY_BYTES = 102400
+RATE_LIMIT_MAX = 60
+RATE_LIMIT_WINDOW_SEC = 60
 
 LOCK = threading.Lock()
+RATE_BUCKETS = defaultdict(deque)
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,16}$")
+DECOY_PATHS = {
+    "/api/v1/internal/backup-keys",
+    "/api/v1/internal/debug-config",
+    "/admin-debug.json",
+    "/.env",
+    "/.git/config",
+}
 
 
 def sanitize_text(value: str, max_len: int = 32) -> str:
@@ -138,7 +156,80 @@ def merge_and_sort(current: list, incoming: list) -> list:
     return merged[:200]
 
 
+def _send_telegram_alert(event: dict) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    text = (
+        f"[HONEYPOT_TRIGGER] MChess Mural\n"
+        f"IP: {event.get('ip')}\n"
+        f"Rota: {event.get('method')} {event.get('path')}\n"
+        f"HWID: {event.get('hwid')}\n"
+        f"UA: {event.get('userAgent')}"
+    )
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": text}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=4).close()
+    except Exception:
+        pass
+
+
+def record_honeypot_event(ip: str, hwid: str, user_agent: str, method: str, path: str) -> None:
+    event = {
+        "event": "HONEYPOT_TRIGGER",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ip": sanitize_text(ip, 64),
+        "hwid": sanitize_text(hwid, 64),
+        "userAgent": sanitize_text(user_agent, 180),
+        "method": sanitize_text(method, 10),
+        "path": sanitize_text(path, 120),
+    }
+    line = json.dumps(event, ensure_ascii=False)
+    try:
+        os.makedirs(os.path.dirname(HONEYPOT_LOG_FILE), exist_ok=True)
+        with open(HONEYPOT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        print(line, file=sys.stderr, flush=True)
+
+    threading.Thread(target=_send_telegram_alert, args=(event,), daemon=True).start()
+
+
+def is_rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    with LOCK:
+        bucket = RATE_BUCKETS[ip]
+        while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SEC:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_MAX:
+            return True
+        bucket.append(now)
+        return False
+
+
 class MuralHandler(BaseHTTPRequestHandler):
+    def _client_ip(self) -> str:
+        cf_ip = self.headers.get("CF-Connecting-IP", "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return xff or self.client_address[0]
+
+    def _is_decoy(self) -> bool:
+        clean_path = self.path.split("?", 1)[0]
+        if clean_path in DECOY_PATHS or clean_path.endswith(".map") or clean_path.endswith(".php"):
+            record_honeypot_event(
+                self._client_ip(),
+                self.headers.get("X-Client-HWID", ""),
+                self.headers.get("User-Agent", ""),
+                self.command,
+                clean_path,
+            )
+            self._send_json(403, {"error": "forbidden"})
+            return True
+        return False
+
     def _send_cors(self):
         origin = self.headers.get("Origin", "")
         safe_origin = origin.replace("\r", "").replace("\n", "")
@@ -156,6 +247,9 @@ class MuralHandler(BaseHTTPRequestHandler):
         self._send_cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -167,6 +261,9 @@ class MuralHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self._is_decoy():
+            return
+
         if self.path == "/health":
             with LOCK:
                 entries = load_entries()
@@ -182,8 +279,15 @@ class MuralHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self):
+        if self._is_decoy():
+            return
+
         if not self.path.startswith("/api/mural"):
             self._send_json(404, {"error": "not_found"})
+            return
+
+        if is_rate_limited(self._client_ip()):
+            self._send_json(429, {"error": "rate_limited"})
             return
 
         try:
@@ -220,6 +324,6 @@ class MuralHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), MuralHandler)
-    print(f"MChess Mural Server ativo em 0.0.0.0:{PORT}")
+    server = ThreadingHTTPServer((HOST, PORT), MuralHandler)
+    print(f"MChess Mural Server ativo em {HOST}:{PORT}")
     server.serve_forever()
